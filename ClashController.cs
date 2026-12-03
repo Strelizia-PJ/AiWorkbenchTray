@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -60,6 +61,13 @@ public static class ClashController
         }
     );
 
+    // 微软商店版 OpenAI Codex 桌面端默认 AppUserModelID（可通过环境变量或 local.config.json 覆盖）
+    public static readonly string CodexAppId = ResolveString(
+        envKey: "CODEX_APP_ID",
+        configKey: "codexAppId",
+        defaultValue: "OpenAI.Codex_2p2nqsd0c76g0!App"
+    );
+
     private const string InternetSettingsRegPath = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     private const int DefaultProxyPort = 7897;
 
@@ -111,6 +119,22 @@ public static class ClashController
     }
 
     /// <summary>
+    /// 按优先级解析字符串配置：环境变量 > local.config.json > 默认值
+    /// </summary>
+    private static string ResolveString(string envKey, string configKey, string defaultValue)
+    {
+        var fromEnv = Environment.GetEnvironmentVariable(envKey);
+        if (!string.IsNullOrWhiteSpace(fromEnv)) return fromEnv;
+
+        if (LocalConfig.TryGetValue(configKey, out var fromCfg) && !string.IsNullOrWhiteSpace(fromCfg))
+        {
+            return fromCfg;
+        }
+
+        return defaultValue;
+    }
+
+    /// <summary>
     /// 动态查找当前活动的 Mihomo Named Pipe 名称（兼容 production / sidecar 等不同内核模式）
     /// </summary>
     public static string? FindMihomoPipeName()
@@ -148,34 +172,89 @@ public static class ClashController
     }
 
     /// <summary>
-    /// 使用原生的 NamedPipeClientStream 与 Mihomo 内核进行 HTTP/1.1 通信
+    /// 使用原生 NamedPipeClientStream 直发标准 HTTP/1.1 请求与 Mihomo 内核通信（避免 SocketsHttpHandler 兼容问题）
     /// </summary>
     private static async Task<(int StatusCode, string Body)> RequestMihomoAsync(
         string pipeName, string method, string path, string? jsonBody = null, string? secret = null)
     {
-        using var handler = new SocketsHttpHandler
-        {
-            ConnectCallback = async (_, ct) =>
-            {
-                var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-                await pipe.ConnectAsync(5000, ct);
-                return pipe;
-            }
-        };
-        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
-        using var req = new HttpRequestMessage(new HttpMethod(method), $"http://localhost{path}");
+        using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        await pipe.ConnectAsync(cts.Token);
+
+        var bodyBytes = jsonBody != null ? Encoding.UTF8.GetBytes(jsonBody) : Array.Empty<byte>();
+        var sb = new StringBuilder();
+        sb.Append($"{method} {path} HTTP/1.1\r\n");
+        sb.Append("Host: localhost\r\n");
+        sb.Append("Connection: close\r\n");
         if (!string.IsNullOrWhiteSpace(secret))
         {
-            req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {secret}");
+            sb.Append($"Authorization: Bearer {secret}\r\n");
         }
-        if (jsonBody != null)
+        if (bodyBytes.Length > 0)
         {
-            req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+            sb.Append("Content-Type: application/json\r\n");
+            sb.Append($"Content-Length: {bodyBytes.Length}\r\n");
+        }
+        sb.Append("\r\n");
+
+        var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
+        await pipe.WriteAsync(headerBytes, cts.Token);
+        if (bodyBytes.Length > 0)
+        {
+            await pipe.WriteAsync(bodyBytes, cts.Token);
+        }
+        await pipe.FlushAsync(cts.Token);
+
+        // 读取完整响应直到服务端按 Connection: close 关闭管道
+        using var ms = new MemoryStream();
+        var buffer = new byte[4096];
+        int read;
+        while ((read = await pipe.ReadAsync(buffer, cts.Token)) > 0)
+        {
+            ms.Write(buffer, 0, read);
         }
 
-        using var resp = await client.SendAsync(req);
-        var body = await resp.Content.ReadAsStringAsync();
-        return ((int)resp.StatusCode, body);
+        var raw = Encoding.UTF8.GetString(ms.ToArray());
+        var sepIdx = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+        var headerPart = sepIdx >= 0 ? raw[..sepIdx] : raw;
+        var bodyPart = sepIdx >= 0 ? raw[(sepIdx + 4)..] : string.Empty;
+
+        // 解析状态码（如 HTTP/1.1 204 No Content）
+        var firstLine = headerPart.Split("\r\n", StringSplitOptions.None).FirstOrDefault() ?? string.Empty;
+        var parts = firstLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var statusCode = parts.Length >= 2 && int.TryParse(parts[1], out var code) ? code : 0;
+
+        // 若服务端使用 Transfer-Encoding: chunked，还原分块正文
+        if (headerPart.Contains("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase))
+        {
+            bodyPart = DecodeChunkedBody(bodyPart);
+        }
+
+        return (statusCode, bodyPart);
+    }
+
+    /// <summary>
+    /// 解码 HTTP/1.1 chunked 响应体
+    /// </summary>
+    private static string DecodeChunkedBody(string chunked)
+    {
+        var result = new StringBuilder();
+        var pos = 0;
+        while (pos < chunked.Length)
+        {
+            var lineEnd = chunked.IndexOf("\r\n", pos, StringComparison.Ordinal);
+            if (lineEnd < 0) break;
+            var sizeHex = chunked[pos..lineEnd].Split(';')[0].Trim();
+            if (!int.TryParse(sizeHex, System.Globalization.NumberStyles.HexNumber, null, out var size) || size == 0)
+            {
+                break;
+            }
+            pos = lineEnd + 2;
+            if (pos + size > chunked.Length) break;
+            result.Append(chunked.AsSpan(pos, size));
+            pos += size + 2;
+        }
+        return result.ToString();
     }
 
     /// <summary>
@@ -236,6 +315,79 @@ public static class ClashController
     }
 
     /// <summary>
+    /// 检查 Windows 系统中 Mihomo TUN 虚拟网卡当前是否处于活跃（Up）状态
+    /// </summary>
+    public static bool IsMihomoTunAdapterUp()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces().Any(nic =>
+                nic.OperationalStatus == OperationalStatus.Up &&
+                (nic.Name.Contains("Mihomo", StringComparison.OrdinalIgnoreCase) ||
+                 nic.Description.Contains("Meta Tunnel", StringComparison.OrdinalIgnoreCase)));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 同步更新 Clash Verge Rev 的 verge.yaml 中 enable_tun_mode，避免配置重载时把 TUN 拉回旧状态
+    /// </summary>
+    private static void SyncVergeYamlTunFlag(bool enable)
+    {
+        try
+        {
+            var vergeYaml = Path.Combine(ClashConfigDir, "verge.yaml");
+            if (!File.Exists(vergeYaml)) return;
+            var content = File.ReadAllText(vergeYaml, Encoding.UTF8);
+            var targetLine = $"enable_tun_mode: {(enable ? "true" : "false")}";
+            string updated;
+            if (Regex.IsMatch(content, @"^enable_tun_mode:\s*(true|false)", RegexOptions.Multiline))
+            {
+                updated = Regex.Replace(content, @"^enable_tun_mode:\s*(true|false)", targetLine, RegexOptions.Multiline);
+            }
+            else
+            {
+                updated = content.TrimEnd() + Environment.NewLine + targetLine + Environment.NewLine;
+            }
+            if (!string.Equals(content, updated, StringComparison.Ordinal))
+            {
+                File.WriteAllText(vergeYaml, updated, new UTF8Encoding(false));
+            }
+        }
+        catch
+        {
+            // 文件被占用等异常不阻断主流程
+        }
+    }
+
+    /// <summary>
+    /// 精准判断 Codex 桌面客户端是否运行中（排除系统后台常驻的 app-server-daemon 误报）
+    /// </summary>
+    public static bool IsCodexDesktopRunning()
+    {
+        foreach (var p in Process.GetProcessesByName("ChatGPT"))
+        {
+            try
+            {
+                var path = p.MainModule?.FileName ?? string.Empty;
+                if (path.Contains("OpenAI.Codex", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // 若遇到权限受限的同名商店进程，按带主窗口兜底判断
+                if (p.MainWindowHandle != IntPtr.Zero) return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// 获取当前工作台状态快照（供左键点击托盘图标时展示）
     /// </summary>
     public static async Task<WorkbenchStatus> GetStatusAsync()
@@ -264,11 +416,11 @@ public static class ClashController
         return new WorkbenchStatus(
             ClashRunning: clashRunning,
             ClashMode: mode,
-            TunEnabled: tun,
+            TunEnabled: tun || IsMihomoTunAdapterUp(),
             SystemProxyEnabled: sysProxy,
             MixedPort: port,
             AntigravityRunning: IsProcessRunning("Antigravity"),
-            CodexRunning: IsProcessRunning("codex")
+            CodexRunning: IsCodexDesktopRunning()
         );
     }
 
@@ -315,7 +467,7 @@ public static class ClashController
             if (doc.RootElement.TryGetProperty("tun", out var t) && t.TryGetProperty("enable", out var te)) tun = te.GetBoolean();
         }
 
-        // 若不是 rule 模式或未开启 TUN，则自动补齐
+        // 若不是 rule 模式或未开启 TUN，则自动补齐并同步 verge.yaml
         if (mode != "rule" || !tun)
         {
             var (patchCode, patchBody) = await RequestMihomoAsync(
@@ -324,6 +476,7 @@ public static class ClashController
             {
                 throw new InvalidOperationException($"切换规则/TUN 失败（HTTP {patchCode}）：{patchBody}");
             }
+            SyncVergeYamlTunFlag(true);
             await Task.Delay(1000);
         }
 
@@ -410,9 +563,9 @@ public static class ClashController
         {
             var tasks = new[]
             {
-                ProbeEndpointAsync("Google / Gemini", "https://www.google.com/generate_204", proxyUrl, 8),
-                ProbeEndpointAsync("OpenAI / Codex", "https://api.openai.com/v1/models", proxyUrl, 8),
-                ProbeEndpointAsync("智谱 / ZCode", "https://open.bigmodel.cn", null, 6),
+                ProbeEndpointAsync("Google", "https://www.google.com/generate_204", proxyUrl, 8),
+                ProbeEndpointAsync("OpenAI", "https://api.openai.com/v1/models", proxyUrl, 8),
+                ProbeEndpointAsync("智谱", "https://open.bigmodel.cn", null, 6),
             };
             latest = (await Task.WhenAll(tasks)).ToList();
 
@@ -447,11 +600,56 @@ public static class ClashController
 
         if (launchCodex)
         {
-            Process.Start(new ProcessStartInfo("cmd.exe", "/c start \"Codex CLI\" codex")
+            // 通过 Windows AppsFolder 拉起真正的 Codex 桌面端 GUI，避免弹出命令行黑框
+            Process.Start(new ProcessStartInfo("explorer.exe", $@"shell:AppsFolder\{CodexAppId}")
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
+                UseShellExecute = true,
             });
+        }
+    }
+
+    /// <summary>
+    /// 优雅关闭所有 AI 工作台进程（Antigravity + Codex 桌面端 ChatGPT.exe + 关联 codex 进程）
+    /// </summary>
+    private static async Task CloseAiProcessesAsync(int waitMs = 3000)
+    {
+        // 先收集属于 OpenAI.Codex 的桌面端进程，避免误杀其他无关应用
+        var codexDesktopProcs = new List<Process>();
+        foreach (var p in Process.GetProcessesByName("ChatGPT"))
+        {
+            try
+            {
+                var path = p.MainModule?.FileName ?? string.Empty;
+                if (path.Contains("OpenAI.Codex", StringComparison.OrdinalIgnoreCase))
+                {
+                    codexDesktopProcs.Add(p);
+                }
+            }
+            catch
+            {
+                codexDesktopProcs.Add(p);
+            }
+        }
+
+        foreach (var p in codexDesktopProcs)
+        {
+            try
+            {
+                if (!p.HasExited && p.MainWindowHandle != IntPtr.Zero) p.CloseMainWindow();
+            }
+            catch { /* 忽略已退出进程 */ }
+        }
+
+        await CloseProcessesGracefullyAsync(new[] { "Antigravity", "codex", "codex-code-mode-host" }, waitMs);
+
+        // 兜底清理尚未退出的 Codex 桌面端残留进程
+        foreach (var p in codexDesktopProcs)
+        {
+            try
+            {
+                if (!p.HasExited) p.Kill(entireProcessTree: true);
+            }
+            catch { /* 忽略已退出进程 */ }
         }
     }
 
@@ -503,25 +701,58 @@ public static class ClashController
     }
 
     /// <summary>
-    /// 关闭 Clash 的 TUN 模式（通过 Mihomo Named Pipe API）
+    /// 关闭 Clash 的 TUN 模式，同步更新 verge.yaml，并双重校验内核配置与 Mihomo 虚拟网卡均已关闭
     /// </summary>
-    public static async Task<bool> DisableTunAsync()
+    public static async Task<(bool Ok, string Message)> DisableTunAsync()
     {
         var pipe = FindMihomoPipeName();
-        if (pipe == null) return false;
-        var (ok, _, secret) = await GetMihomoConfigsAsync(pipe);
-        if (!ok) return false;
-        var (code, _) = await RequestMihomoAsync(pipe, "PATCH", "/configs", "{\"tun\":{\"enable\":false}}", secret);
-        return code < 400;
+        if (pipe == null) return (false, "未找到 Clash 内核管道");
+
+        var (ok, doc, secret) = await GetMihomoConfigsAsync(pipe);
+        doc?.Dispose();
+        if (!ok) return (false, "读取 Clash 内核配置失败");
+
+        var (code, body) = await RequestMihomoAsync(pipe, "PATCH", "/configs", "{\"tun\":{\"enable\":false}}", secret);
+        if (code < 200 || code >= 300)
+        {
+            return (false, $"内核拒绝关闭 TUN (HTTP {code}): {body}");
+        }
+
+        // 同步更新 Clash Verge 配置文件，防止后续配置重载把 TUN 拉回开启状态
+        SyncVergeYamlTunFlag(false);
+
+        // 等待 800ms 后严格双重校验：回读内核必须成功且 tun.enable==false，同时 Mihomo 虚拟网卡必须已下线
+        await Task.Delay(800);
+        var (vOk, vDoc, _) = await GetMihomoConfigsAsync(pipe);
+        if (!vOk || vDoc == null)
+        {
+            return (false, "关闭后回读内核配置失败，无法确认 TUN 已关闭");
+        }
+
+        bool kernelTunOn;
+        using (vDoc)
+        {
+            kernelTunOn = vDoc.RootElement.TryGetProperty("tun", out var t)
+                && t.TryGetProperty("enable", out var te)
+                && te.GetBoolean();
+        }
+
+        var adapterUp = IsMihomoTunAdapterUp();
+        if (kernelTunOn || adapterUp)
+        {
+            return (false, $"TUN 仍未关闭（内核:{(kernelTunOn ? "开" : "关")} / 网卡:{(adapterUp ? "在线" : "已关")}）");
+        }
+
+        return (true, "TUN 已关闭");
     }
 
     /// <summary>
     /// 收工方案 A：先关闭 Antigravity 和 Codex，然后关闭 Clash 的 TUN 模式（保留 Clash 与系统代理）
     /// </summary>
-    public static async Task ShutdownAiAndDisableTunAsync()
+    public static async Task<(bool TunClosed, string Detail)> ShutdownAiAndDisableTunAsync()
     {
-        await CloseProcessesGracefullyAsync(new[] { "Antigravity", "codex" }, waitMs: 3000);
-        await DisableTunAsync();
+        await CloseAiProcessesAsync(waitMs: 3000);
+        return await DisableTunAsync();
     }
 
     /// <summary>
@@ -529,7 +760,7 @@ public static class ClashController
     /// </summary>
     public static async Task ShutdownAllIncludingClashAsync()
     {
-        await CloseProcessesGracefullyAsync(new[] { "Antigravity", "codex" }, waitMs: 3000);
+        await CloseAiProcessesAsync(waitMs: 3000);
 
         // 先通过内核 API 关闭 TUN，再温和关闭 Clash Verge（模拟右键退出），超时则强杀
         await DisableTunAsync();

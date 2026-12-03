@@ -135,18 +135,33 @@ public sealed class TrayAppContext : ApplicationContext
     }
 
     /// <summary>
-    /// 左键点击：读取并展示当前 Clash / TUN / 系统代理 / AI 进程状态
+    /// 将三路测通结果格式化为紧凑 2 行短文本，确保右下角通知第一眼显示完整
+    /// </summary>
+    private static string FormatCompactProbes(List<ProbeResult> results)
+    {
+        static string ShortItem(ProbeResult r) =>
+            r.Ok ? $"{r.Name} {r.StatusCode}({r.LatencyMs}ms)" : $"{r.Name} 断";
+
+        if (results.Count >= 3)
+        {
+            return $"{ShortItem(results[0])} | {ShortItem(results[1])}\n{ShortItem(results[2])}";
+        }
+        return string.Join(" | ", results.Select(ShortItem));
+    }
+
+    /// <summary>
+    /// 左键点击：读取并展示当前 Clash / TUN / 系统代理 / AI 进程状态（极简两行）
     /// </summary>
     private async Task ShowCurrentStatusAsync()
     {
         try
         {
             var s = await Task.Run(ClashController.GetStatusAsync);
+            var clashPart = s.ClashRunning ? $"{s.ClashMode}(:{s.MixedPort})" : "关";
             var msg =
-                $"Clash: {(s.ClashRunning ? $"运行中 ({s.ClashMode}, :{s.MixedPort})" : "未运行")}\n" +
-                $"TUN: {(s.TunEnabled ? "已开启" : "已关闭")} | 系统代理: {(s.SystemProxyEnabled ? "已开启" : "已关闭")}\n" +
-                $"Antigravity: {(s.AntigravityRunning ? "运行中" : "未运行")} | Codex: {(s.CodexRunning ? "运行中" : "未运行")}";
-            ShowTip("AI 工作台当前状态", msg, ToolTipIcon.Info);
+                $"Clash:{clashPart} | TUN:{(s.TunEnabled ? "开" : "关")} | 代理:{(s.SystemProxyEnabled ? "开" : "关")}\n" +
+                $"反重力:{(s.AntigravityRunning ? "开" : "关")} | Codex:{(s.CodexRunning ? "开" : "关")}";
+            ShowTip("工作台状态", msg, ToolTipIcon.Info);
         }
         catch (Exception ex)
         {
@@ -163,29 +178,27 @@ public sealed class TrayAppContext : ApplicationContext
         SetBusy(true, "AI 工作台：正在启动 Clash 并测通代理...");
         try
         {
-            ShowTip("一键启动中 (1/3)", "正在检查 Clash Verge（规则模式 + 系统代理 + TUN）...", ToolTipIcon.Info);
             var port = await Task.Run(ClashController.EnsureClashRuleSysProxyTunAsync);
-
-            ShowTip("一键启动中 (2/3)", $"正在通过 127.0.0.1:{port} 实测代理连通性...", ToolTipIcon.Info);
 
             // 支持测不通时弹窗让用户选择：重试 / 强行启动 / 取消
             while (true)
             {
                 var (allCoreOk, results) = await Task.Run(() => ClashController.TestConnectivityAsync(port, maxAttempts: 3));
-                var summary = string.Join("\n", results.Select(r => $"{(r.Ok ? "[通]" : "[断]")} {r.Name}: {r.Detail}"));
+                var compact = FormatCompactProbes(results);
 
                 if (allCoreOk)
                 {
                     ClashController.LaunchApps(launchAntigravity: true, launchCodex: launchCodex);
-                    var launched = launchCodex ? "Antigravity + Codex" : "Antigravity";
-                    ShowTip("一键启动完成", $"已启动 {launched}\n{summary}", ToolTipIcon.Info);
+                    var launched = launchCodex ? "反重力 + Codex" : "反重力";
+                    ShowTip($"已启动 {launched}", compact, ToolTipIcon.Info);
                     break;
                 }
 
                 // 3 次重试后仍不通，弹出原生对话框让用户决定
+                var detail = string.Join("\n", results.Select(r => $"{(r.Ok ? "[通]" : "[断]")} {r.Name}: {r.Detail}"));
                 var choice = MessageBox.Show(
-                    $"代理连通性测试未通过（已自动重试 3 次）：\n\n{summary}\n\n" +
-                    "点击「中止」= 取消启动\n点击「重试」= 重新测试连通性\n点击「忽略」= 仍强行打开应用",
+                    $"代理连通性测试未通过（已重试 3 次）：\n\n{detail}\n\n" +
+                    "中止 = 取消启动 | 重试 = 重新测试 | 忽略 = 仍强行打开",
                     "AI 工作台 - 代理未连通",
                     MessageBoxButtons.AbortRetryIgnore,
                     MessageBoxIcon.Warning
@@ -198,7 +211,7 @@ public sealed class TrayAppContext : ApplicationContext
                 if (choice == DialogResult.Ignore)
                 {
                     ClashController.LaunchApps(launchAntigravity: true, launchCodex: launchCodex);
-                    ShowTip("已强行启动", "代理存在异常，已按你的选择继续打开应用。", ToolTipIcon.Warning);
+                    ShowTip("已强行启动", "代理异常，已继续打开应用。", ToolTipIcon.Warning);
                     break;
                 }
 
@@ -227,8 +240,7 @@ public sealed class TrayAppContext : ApplicationContext
         {
             var status = await Task.Run(ClashController.GetStatusAsync);
             var (allCoreOk, results) = await Task.Run(() => ClashController.TestConnectivityAsync(status.MixedPort, maxAttempts: 1));
-            var summary = string.Join("\n", results.Select(r => $"{(r.Ok ? "[通]" : "[断]")} {r.Name}: {r.Detail}"));
-            ShowTip(allCoreOk ? "代理连通正常" : "代理连通异常", summary, allCoreOk ? ToolTipIcon.Info : ToolTipIcon.Warning);
+            ShowTip(allCoreOk ? "代理连通正常" : "代理连通异常", FormatCompactProbes(results), allCoreOk ? ToolTipIcon.Info : ToolTipIcon.Warning);
         }
         catch (Exception ex)
         {
@@ -249,8 +261,15 @@ public sealed class TrayAppContext : ApplicationContext
         SetBusy(true, "AI 工作台：正在关闭 AI 并关闭 TUN...");
         try
         {
-            await Task.Run(ClashController.ShutdownAiAndDisableTunAsync);
-            ShowTip("收工完成", "已关闭 Antigravity 与 Codex，并关闭 TUN 模式（Clash 保持后台运行）。", ToolTipIcon.Info);
+            var (tunClosed, detail) = await Task.Run(ClashController.ShutdownAiAndDisableTunAsync);
+            if (tunClosed)
+            {
+                ShowTip("收工完成", "AI 已关 | TUN: 关 | Clash 保持运行", ToolTipIcon.Info);
+            }
+            else
+            {
+                ShowTip("AI 已关，但 TUN 未关闭", detail, ToolTipIcon.Warning);
+            }
         }
         catch (Exception ex)
         {
@@ -272,7 +291,7 @@ public sealed class TrayAppContext : ApplicationContext
         try
         {
             await Task.Run(ClashController.ShutdownAllIncludingClashAsync);
-            ShowTip("已全部关闭", "已关闭 Antigravity、Codex 与 Clash Verge。", ToolTipIcon.Info);
+            ShowTip("已全部关闭", "反重力、Codex 与 Clash 均已退出", ToolTipIcon.Info);
         }
         catch (Exception ex)
         {
