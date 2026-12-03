@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- 编译为纯 Windows 桌面程序，启动无任何控制台黑框 -->
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net6.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>AiWorkbenchTray</AssemblyName>
+    <RootNamespace>AiWorkbenchTray</RootNamespace>
+  </PropertyGroup>
+</Project>
