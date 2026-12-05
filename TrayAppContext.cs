@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing;
 using Microsoft.Win32;
 
@@ -19,6 +20,7 @@ public sealed class TrayAppContext : ApplicationContext
     private readonly ContextMenuStrip _menu;
     private readonly ToolStripMenuItem _itemLaunchAg;
     private readonly ToolStripMenuItem _itemLaunchBoth;
+    private readonly ToolStripMenuItem _itemLaunchCodex;
     private readonly ToolStripMenuItem _itemTestProxy;
     private readonly ToolStripMenuItem _itemShutdownTun;
     private readonly ToolStripMenuItem _itemShutdownAll;
@@ -28,15 +30,20 @@ public sealed class TrayAppContext : ApplicationContext
 
     // 防止用户连续点击触发并发启停冲突
     private bool _isBusy;
+    private int _tunStatusVersion;
 
     public TrayAppContext()
     {
         _idleIcon = LoadTrayIcon(IdleIconResourceName);
         _busyIcon = LoadTrayIcon(BusyIconResourceName);
 
-        _itemLaunchAg = new ToolStripMenuItem("一键启动 (Antigravity)", null, async (_, _) => await RunStartupFlowAsync(launchCodex: false));
-        _itemLaunchBoth = new ToolStripMenuItem("一键启动 (Antigravity + Codex)", null, async (_, _) => await RunStartupFlowAsync(launchCodex: true));
-        _itemTestProxy = new ToolStripMenuItem("仅测试代理连通性", null, async (_, _) => await RunProbeOnlyAsync());
+        _itemLaunchAg = new ToolStripMenuItem("一键启动 (Antigravity)", null, async (_, _) => await RunStartupFlowAsync(launchAntigravity: true, launchCodex: false));
+        _itemLaunchBoth = new ToolStripMenuItem("一键启动 (Antigravity + Codex)", null, async (_, _) => await RunStartupFlowAsync(launchAntigravity: true, launchCodex: true));
+        _itemLaunchCodex = new ToolStripMenuItem("一键启动 (仅 Codex)", null, async (_, _) => await RunStartupFlowAsync(launchAntigravity: false, launchCodex: true));
+        _itemTestProxy = new ToolStripMenuItem("仅测试代理连通性", null, async (_, _) => await RunProbeOnlyAsync())
+        {
+            Enabled = false
+        };
 
         _itemShutdownTun = new ToolStripMenuItem("收工：关闭 AI + 关闭 TUN（保留 Clash）", null, async (_, _) => await RunShutdownTunOnlyAsync());
         _itemShutdownAll = new ToolStripMenuItem("全关：关闭 AI + 关闭 Clash", null, async (_, _) => await RunShutdownAllAsync());
@@ -53,6 +60,7 @@ public sealed class TrayAppContext : ApplicationContext
         {
             _itemLaunchAg,
             _itemLaunchBoth,
+            _itemLaunchCodex,
             _itemTestProxy,
             new ToolStripSeparator(),
             _itemShutdownTun,
@@ -61,6 +69,7 @@ public sealed class TrayAppContext : ApplicationContext
             _itemAutoStart,
             itemExit
         });
+        _menu.Opening += async (_, _) => await RefreshTestProxyAvailabilityAsync();
 
         _trayIcon = new NotifyIcon
         {
@@ -107,9 +116,37 @@ public sealed class TrayAppContext : ApplicationContext
 
         _itemLaunchAg.Enabled = !busy;
         _itemLaunchBoth.Enabled = !busy;
-        _itemTestProxy.Enabled = !busy;
+        _itemLaunchCodex.Enabled = !busy;
         _itemShutdownTun.Enabled = !busy;
         _itemShutdownAll.Enabled = !busy;
+
+        // 启停操作可能改变 TUN 状态，使操作前的查询结果失效。
+        _tunStatusVersion++;
+        _itemTestProxy.Enabled = false;
+        if (!busy && _menu.Visible)
+        {
+            _ = RefreshTestProxyAvailabilityAsync();
+        }
+    }
+
+    private async Task RefreshTestProxyAvailabilityAsync()
+    {
+        var version = ++_tunStatusVersion;
+        _itemTestProxy.Enabled = false;
+        if (_isBusy) return;
+
+        try
+        {
+            var status = await Task.Run(ClashController.GetStatusAsync);
+            if (version == _tunStatusVersion && !_isBusy && !_menu.IsDisposed)
+            {
+                _itemTestProxy.Enabled = status.TunEnabled;
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"读取测通菜单的 TUN 状态失败：{ex.Message}");
+        }
     }
 
     private void ShowTip(string title, string text, ToolTipIcon icon)
@@ -156,13 +193,19 @@ public sealed class TrayAppContext : ApplicationContext
     /// <summary>
     /// 一键启动主流程：打开 Clash（规则+系统代理+TUN）-> 实测三路连通（最多重试3次）-> 启动目标应用
     /// </summary>
-    private async Task RunStartupFlowAsync(bool launchCodex)
+    private async Task RunStartupFlowAsync(bool launchAntigravity, bool launchCodex)
     {
         if (_isBusy) return;
         SetBusy(true, "AI 工作台：正在启动 Clash 并测通代理...");
         try
         {
             var port = await Task.Run(ClashController.EnsureClashRuleSysProxyTunAsync);
+            var launched = (launchAntigravity, launchCodex) switch
+            {
+                (true, true) => "反重力 + Codex",
+                (true, false) => "反重力",
+                _ => "Codex"
+            };
 
             // 支持测不通时弹窗让用户选择：重试 / 强行启动 / 取消
             while (true)
@@ -172,8 +215,7 @@ public sealed class TrayAppContext : ApplicationContext
 
                 if (allCoreOk)
                 {
-                    ClashController.LaunchApps(launchAntigravity: true, launchCodex: launchCodex);
-                    var launched = launchCodex ? "反重力 + Codex" : "反重力";
+                    ClashController.LaunchApps(launchAntigravity, launchCodex);
                     ShowTip($"已启动 {launched}", compact, ToolTipIcon.Info);
                     break;
                 }
@@ -194,8 +236,8 @@ public sealed class TrayAppContext : ApplicationContext
                 }
                 if (choice == DialogResult.Ignore)
                 {
-                    ClashController.LaunchApps(launchAntigravity: true, launchCodex: launchCodex);
-                    ShowTip("已强行启动", "代理异常，已继续打开应用。", ToolTipIcon.Warning);
+                    ClashController.LaunchApps(launchAntigravity, launchCodex);
+                    ShowTip($"已强行启动 {launched}", "代理异常，已继续打开应用。", ToolTipIcon.Warning);
                     break;
                 }
 
@@ -223,6 +265,12 @@ public sealed class TrayAppContext : ApplicationContext
         try
         {
             var status = await Task.Run(ClashController.GetStatusAsync);
+            if (!status.TunEnabled)
+            {
+                ShowTip("测试已取消", "TUN 未开启。", ToolTipIcon.Warning);
+                return;
+            }
+
             var (allCoreOk, results) = await Task.Run(() => ClashController.TestConnectivityAsync(status.MixedPort, maxAttempts: 1));
             ShowTip(allCoreOk ? "代理连通正常" : "代理连通异常", FormatCompactProbes(results), allCoreOk ? ToolTipIcon.Info : ToolTipIcon.Warning);
         }

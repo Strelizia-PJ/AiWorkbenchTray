@@ -8,7 +8,8 @@
 - **右键托盘菜单**：
   - **一键启动 (Antigravity)**：自动拉起 Clash Verge Rev 并确保处于 **规则模式（`rule`）+ 系统代理 + TUN** → 实测 Google / OpenAI / 智谱三路连通（失败自动重试 3 次，仍不通弹窗选「重试 / 忽略强开 / 中止」）→ 打开 Antigravity。
   - **一键启动 (Antigravity + Codex)**：同上流程，同时启动 Antigravity 与 Codex。
-  - **仅测试代理连通性**：随时检测三路网络延迟。
+  - **一键启动 (仅 Codex)**：同上流程，只启动 Codex。
+  - **仅测试代理连通性**：TUN 已开启且托盘空闲时可点击，检测三路网络延迟。
   - **收工：关闭 AI + 关闭 TUN（保留 Clash）**：先优雅关闭 Antigravity 和 Codex（3 秒后清残留），再关闭 TUN 模式，保留 Clash 与系统代理供日常浏览。
   - **全关：关闭 AI + 关闭 Clash**：先优雅关闭 Antigravity 和 Codex，再关闭 TUN 并温和退出 Clash（超时强杀并兜底关闭系统代理防止断网）。
   - **开机自启**：一键切换当前用户注册表自启项。
