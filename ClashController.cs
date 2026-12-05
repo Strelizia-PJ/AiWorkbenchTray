@@ -426,6 +426,7 @@ public static class ClashController
 
     /// <summary>
     /// 步骤 1：启动 Clash Verge Rev 并确保处于「规则模式 + 系统代理 + TUN 模式」
+    /// 若此前以非 TUN 模式关闭了 Clash，启动前会预先开启 verge.yaml 的 enable_tun_mode，并在启动后严格校验 TUN 与虚拟网卡已就绪。
     /// </summary>
     public static async Task<int> EnsureClashRuleSysProxyTunAsync()
     {
@@ -435,6 +436,8 @@ public static class ClashController
             {
                 throw new FileNotFoundException($"未找到 Clash Verge 程序：{ClashExe}");
             }
+            // 启动前预先将 verge.yaml 的 enable_tun_mode 置为 true，确保冷启动直接以 TUN 模式拉起
+            SyncVergeYamlTunFlag(true);
             Process.Start(new ProcessStartInfo(ClashExe) { UseShellExecute = true });
         }
 
@@ -467,8 +470,8 @@ public static class ClashController
             if (doc.RootElement.TryGetProperty("tun", out var t) && t.TryGetProperty("enable", out var te)) tun = te.GetBoolean();
         }
 
-        // 若不是 rule 模式或未开启 TUN，则自动补齐并同步 verge.yaml
-        if (mode != "rule" || !tun)
+        // 若不是 rule 模式、内核 TUN 未开或虚拟网卡未上线，则下发 PATCH 并同步 verge.yaml
+        if (mode != "rule" || !tun || !IsMihomoTunAdapterUp())
         {
             var (patchCode, patchBody) = await RequestMihomoAsync(
                 pipe, "PATCH", "/configs", "{\"mode\":\"rule\",\"tun\":{\"enable\":true}}", secret);
@@ -477,7 +480,33 @@ public static class ClashController
                 throw new InvalidOperationException($"切换规则/TUN 失败（HTTP {patchCode}）：{patchBody}");
             }
             SyncVergeYamlTunFlag(true);
-            await Task.Delay(1000);
+
+            // 严格轮询等待最多 8 秒，确认内核 tun.enable==true 且 Mihomo 虚拟网卡已实际在线
+            var tunReady = false;
+            for (var i = 0; i < 16; i++)
+            {
+                await Task.Delay(500);
+                var (vOk, vDoc, _) = await GetMihomoConfigsAsync(pipe);
+                var kernelOn = false;
+                if (vOk && vDoc != null)
+                {
+                    using (vDoc)
+                    {
+                        kernelOn = vDoc.RootElement.TryGetProperty("tun", out var vt)
+                            && vt.TryGetProperty("enable", out var vte)
+                            && vte.GetBoolean();
+                    }
+                }
+                if (kernelOn && IsMihomoTunAdapterUp())
+                {
+                    tunReady = true;
+                    break;
+                }
+            }
+            if (!tunReady)
+            {
+                throw new InvalidOperationException("已尝试开启 TUN，但内核或 Mihomo 虚拟网卡未就绪，已阻止启动 AI 应用。");
+            }
         }
 
         // 确保系统代理已开启并指向本地混合端口

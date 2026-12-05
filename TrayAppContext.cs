@@ -131,7 +131,8 @@ public sealed class TrayAppContext : ApplicationContext
 
     private void ShowTip(string title, string text, ToolTipIcon icon)
     {
-        _trayIcon.ShowBalloonTip(3500, title, text, icon);
+        // 使用自绘右下角浮窗，彻底避免 Windows 11 重启后或勿扰模式下系统 BalloonTip 被静默吞掉的问题
+        ToastPopup.ShowToast(title, text, icon, icon == ToolTipIcon.Error ? 6000 : 4200);
     }
 
     /// <summary>
