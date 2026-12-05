@@ -8,5 +8,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>AiWorkbenchTray</AssemblyName>
     <RootNamespace>AiWorkbenchTray</RootNamespace>
+    <!-- exe 文件图标（资源管理器 / 任务栏显示） -->
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 托盘图标：多尺寸 .ico 嵌入程序集，空闲为青色霓虹、忙碌为橙色霓虹 -->
+    <EmbeddedResource Include="Assets\app.ico" LogicalName="AiWorkbenchTray.Icons.Idle.ico" />
+    <EmbeddedResource Include="Assets\app-busy.ico" LogicalName="AiWorkbenchTray.Icons.Busy.ico" />
+  </ItemGroup>
 </Project>

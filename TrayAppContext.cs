@@ -1,6 +1,4 @@
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
 namespace AiWorkbenchTray;
@@ -13,6 +11,9 @@ public sealed class TrayAppContext : ApplicationContext
 {
     private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AutoStartValueName = "AiWorkbenchTray";
+    // 嵌入的多尺寸托盘图标（Assets\app.ico 与 Assets\app-busy.ico）
+    private const string IdleIconResourceName = "AiWorkbenchTray.Icons.Idle.ico";
+    private const string BusyIconResourceName = "AiWorkbenchTray.Icons.Busy.ico";
 
     private readonly NotifyIcon _trayIcon;
     private readonly ContextMenuStrip _menu;
@@ -28,13 +29,10 @@ public sealed class TrayAppContext : ApplicationContext
     // 防止用户连续点击触发并发启停冲突
     private bool _isBusy;
 
-    [DllImport("user32.dll", CharSet = CharSet.Auto)]
-    private static extern bool DestroyIcon(IntPtr handle);
-
     public TrayAppContext()
     {
-        _idleIcon = CreateTrayIcon(Color.FromArgb(45, 110, 245));
-        _busyIcon = CreateTrayIcon(Color.FromArgb(235, 155, 25));
+        _idleIcon = LoadTrayIcon(IdleIconResourceName);
+        _busyIcon = LoadTrayIcon(BusyIconResourceName);
 
         _itemLaunchAg = new ToolStripMenuItem("一键启动 (Antigravity)", null, async (_, _) => await RunStartupFlowAsync(launchCodex: false));
         _itemLaunchBoth = new ToolStripMenuItem("一键启动 (Antigravity + Codex)", null, async (_, _) => await RunStartupFlowAsync(launchCodex: true));
@@ -85,32 +83,17 @@ public sealed class TrayAppContext : ApplicationContext
     }
 
     /// <summary>
-    /// 动态绘制简洁清晰的圆角托盘图标（无需外部 .ico 文件）
+    /// 从嵌入的多尺寸 .ico 中取出与当前 DPI 下托盘尺寸最匹配的一帧
     /// </summary>
-    private static Icon CreateTrayIcon(Color bgColor)
+    private static Icon LoadTrayIcon(string resourceName)
     {
-        using var bmp = new Bitmap(32, 32);
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(Color.Transparent);
-
-        using var bgBrush = new SolidBrush(bgColor);
-        g.FillEllipse(bgBrush, 2, 2, 28, 28);
-
-        using var font = new Font("Segoe UI", 11.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var textBrush = new SolidBrush(Color.White);
-        var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        g.DrawString("AI", font, textBrush, new RectangleF(1, 2, 30, 29), sf);
-
-        var hIcon = bmp.GetHicon();
-        try
+        using var stream = typeof(TrayAppContext).Assembly.GetManifestResourceStream(resourceName);
+        if (stream == null)
         {
-            return (Icon)Icon.FromHandle(hIcon).Clone();
+            throw new InvalidOperationException($"缺少嵌入的托盘图标资源：{resourceName}");
         }
-        finally
-        {
-            DestroyIcon(hIcon);
-        }
+        // 图标数据在构造时已完整读入内存，流可以随即释放
+        return new Icon(stream, SystemInformation.SmallIconSize);
     }
 
     /// <summary>
