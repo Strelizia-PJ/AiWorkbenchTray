@@ -137,7 +137,9 @@ public static class ClashController
     /// <summary>
     /// 动态查找当前活动的 Mihomo Named Pipe 名称（兼容 production / sidecar 等不同内核模式）
     /// </summary>
-    public static string? FindMihomoPipeName()
+    public static string? FindMihomoPipeName() => FindMihomoPipeName(throwOnError: false);
+
+    private static string? FindMihomoPipeName(bool throwOnError)
     {
         try
         {
@@ -146,7 +148,7 @@ public static class ClashController
                 ?? pipes.FirstOrDefault(n => n.StartsWith("verge-mihomo-", StringComparison.OrdinalIgnoreCase))
                 ?? pipes.FirstOrDefault(n => n.Contains("mihomo", StringComparison.OrdinalIgnoreCase));
         }
-        catch
+        catch when (!throwOnError)
         {
             return null;
         }
@@ -260,27 +262,34 @@ public static class ClashController
     /// <summary>
     /// 读取 Mihomo 当前配置（若启用了 secret 鉴权失败，自动回退无鉴权重试一次）
     /// </summary>
-    private static async Task<(bool Ok, JsonDocument? Doc, string SecretUsed)> GetMihomoConfigsAsync(string pipeName)
+    private static async Task<(JsonDocument Doc, string SecretUsed)> ReadMihomoConfigsAsync(string pipeName)
     {
         var secret = ReadClashSecret();
+        var (code, body) = await RequestMihomoAsync(pipeName, "GET", "/configs", null, secret);
+        if (code == 401 && !string.IsNullOrEmpty(secret))
+        {
+            secret = string.Empty;
+            (code, body) = await RequestMihomoAsync(pipeName, "GET", "/configs", null, secret);
+        }
+        if (code != 200 || string.IsNullOrWhiteSpace(body))
+        {
+            throw new InvalidOperationException($"无法读取 Clash 内核配置（HTTP {code}）。");
+        }
+        return (JsonDocument.Parse(body), secret);
+    }
+
+    private static async Task<(bool Ok, JsonDocument? Doc, string SecretUsed)> GetMihomoConfigsAsync(string pipeName)
+    {
         try
         {
-            var (code, body) = await RequestMihomoAsync(pipeName, "GET", "/configs", null, secret);
-            if (code == 401 && !string.IsNullOrEmpty(secret))
-            {
-                secret = string.Empty;
-                (code, body) = await RequestMihomoAsync(pipeName, "GET", "/configs", null, string.Empty);
-            }
-            if (code == 200 && !string.IsNullOrWhiteSpace(body))
-            {
-                return (true, JsonDocument.Parse(body), secret);
-            }
+            var (doc, secret) = await ReadMihomoConfigsAsync(pipeName);
+            return (true, doc, secret);
         }
         catch
         {
-            // 管道尚未完全就绪时忽略异常
+            // 状态查询与收工流程沿用失败时的状态提示
+            return (false, null, string.Empty);
         }
-        return (false, null, secret);
     }
 
     /// <summary>
@@ -317,7 +326,9 @@ public static class ClashController
     /// <summary>
     /// 检查 Windows 系统中 Mihomo TUN 虚拟网卡当前是否处于活跃（Up）状态
     /// </summary>
-    public static bool IsMihomoTunAdapterUp()
+    public static bool IsMihomoTunAdapterUp() => IsMihomoTunAdapterUp(throwOnError: false);
+
+    private static bool IsMihomoTunAdapterUp(bool throwOnError)
     {
         try
         {
@@ -326,7 +337,7 @@ public static class ClashController
                 (nic.Name.Contains("Mihomo", StringComparison.OrdinalIgnoreCase) ||
                  nic.Description.Contains("Meta Tunnel", StringComparison.OrdinalIgnoreCase)));
         }
-        catch
+        catch when (!throwOnError)
         {
             return false;
         }
@@ -335,31 +346,28 @@ public static class ClashController
     /// <summary>
     /// 同步更新 Clash Verge Rev 的 verge.yaml 中 enable_tun_mode，避免配置重载时把 TUN 拉回旧状态
     /// </summary>
-    private static void SyncVergeYamlTunFlag(bool enable)
+    private static void SyncVergeYamlTunFlag(bool enable, bool allowMissing = false)
     {
+        var vergeYaml = Path.Combine(ClashConfigDir, "verge.yaml");
+        string content;
         try
         {
-            var vergeYaml = Path.Combine(ClashConfigDir, "verge.yaml");
-            if (!File.Exists(vergeYaml)) return;
-            var content = File.ReadAllText(vergeYaml, Encoding.UTF8);
-            var targetLine = $"enable_tun_mode: {(enable ? "true" : "false")}";
-            string updated;
-            if (Regex.IsMatch(content, @"^enable_tun_mode:\s*(true|false)", RegexOptions.Multiline))
-            {
-                updated = Regex.Replace(content, @"^enable_tun_mode:\s*(true|false)", targetLine, RegexOptions.Multiline);
-            }
-            else
-            {
-                updated = content.TrimEnd() + Environment.NewLine + targetLine + Environment.NewLine;
-            }
-            if (!string.Equals(content, updated, StringComparison.Ordinal))
-            {
-                File.WriteAllText(vergeYaml, updated, new UTF8Encoding(false));
-            }
+            content = File.ReadAllText(vergeYaml, Encoding.UTF8);
         }
-        catch
+        catch (IOException ex) when (allowMissing && (ex is FileNotFoundException or DirectoryNotFoundException))
         {
-            // 文件被占用等异常不阻断主流程
+            // 首次启动前可能还没有配置文件，启动后再同步
+            return;
+        }
+
+        var targetLine = $"enable_tun_mode: {(enable ? "true" : "false")}";
+        const string pattern = @"^enable_tun_mode:(?:[ \t]*[^#\r\n \t]+)?";
+        var updated = Regex.IsMatch(content, pattern, RegexOptions.Multiline)
+            ? Regex.Replace(content, pattern, targetLine, RegexOptions.Multiline)
+            : content.TrimEnd() + Environment.NewLine + targetLine + Environment.NewLine;
+        if (!string.Equals(content, updated, StringComparison.Ordinal))
+        {
+            File.WriteAllText(vergeYaml, updated, new UTF8Encoding(false));
         }
     }
 
@@ -425,10 +433,14 @@ public static class ClashController
     }
 
     /// <summary>
-    /// 步骤 1：启动 Clash Verge Rev 并确保处于「规则模式 + 系统代理 + TUN 模式」
-    /// 若此前以非 TUN 模式关闭了 Clash，启动前会预先开启 verge.yaml 的 enable_tun_mode，并在启动后严格校验 TUN 与虚拟网卡已就绪。
+    /// 一键启动的第一步：确保 Clash 处于规则模式并启用系统代理与 TUN
     /// </summary>
-    public static async Task<int> EnsureClashRuleSysProxyTunAsync()
+    public static Task<int> EnsureClashRuleSysProxyTunAsync() => EnsureClashRuleSysProxyAsync(enableTun: true);
+
+    /// <summary>
+    /// 启动 Clash 或切换已运行实例，确保规则模式、目标 TUN 状态和系统代理就绪
+    /// </summary>
+    public static async Task<int> EnsureClashRuleSysProxyAsync(bool enableTun)
     {
         if (!IsProcessRunning("clash-verge"))
         {
@@ -436,85 +448,28 @@ public static class ClashController
             {
                 throw new FileNotFoundException($"未找到 Clash Verge 程序：{ClashExe}");
             }
-            // 启动前预先将 verge.yaml 的 enable_tun_mode 置为 true，确保冷启动直接以 TUN 模式拉起
-            SyncVergeYamlTunFlag(true);
+            // 冷启动前先同步目标 TUN 状态，避免 Clash 读到上次的开关值
+            SyncVergeYamlTunFlag(enableTun, allowMissing: true);
             Process.Start(new ProcessStartInfo(ClashExe) { UseShellExecute = true });
         }
 
-        // 等待 Mihomo 控制管道就绪（最多 20 秒）
-        string? pipe = null;
-        for (var i = 0; i < 20; i++)
-        {
-            pipe = FindMihomoPipeName();
-            if (pipe != null) break;
-            await Task.Delay(1000);
-        }
-        if (pipe == null)
-        {
-            throw new TimeoutException("等待 Clash Verge 内核就绪超时（未检测到 Mihomo 管道）。");
-        }
-
-        var (ok, doc, secret) = await GetMihomoConfigsAsync(pipe);
-        if (!ok || doc == null)
-        {
-            throw new InvalidOperationException("无法读取 Clash Verge 内核配置。");
-        }
-
-        int port = DefaultProxyPort;
-        string mode = string.Empty;
-        bool tun = false;
+        var (pipe, doc, secret) = await WaitForMihomoConfigsAsync();
         using (doc)
         {
-            if (doc.RootElement.TryGetProperty("mixed-port", out var p) && p.TryGetInt32(out var pv)) port = pv;
-            if (doc.RootElement.TryGetProperty("mode", out var m)) mode = (m.GetString() ?? "").ToLowerInvariant();
-            if (doc.RootElement.TryGetProperty("tun", out var t) && t.TryGetProperty("enable", out var te)) tun = te.GetBoolean();
-        }
-
-        // 若不是 rule 模式、内核 TUN 未开或虚拟网卡未上线，则下发 PATCH 并同步 verge.yaml
-        if (mode != "rule" || !tun || !IsMihomoTunAdapterUp())
-        {
-            var (patchCode, patchBody) = await RequestMihomoAsync(
-                pipe, "PATCH", "/configs", "{\"mode\":\"rule\",\"tun\":{\"enable\":true}}", secret);
-            if (patchCode >= 400)
+            if (!IsClashModeReady(doc.RootElement, enableTun))
             {
-                throw new InvalidOperationException($"切换规则/TUN 失败（HTTP {patchCode}）：{patchBody}");
-            }
-            SyncVergeYamlTunFlag(true);
-
-            // 严格轮询等待最多 8 秒，确认内核 tun.enable==true 且 Mihomo 虚拟网卡已实际在线
-            var tunReady = false;
-            for (var i = 0; i < 16; i++)
-            {
-                await Task.Delay(500);
-                var (vOk, vDoc, _) = await GetMihomoConfigsAsync(pipe);
-                var kernelOn = false;
-                if (vOk && vDoc != null)
+                var payload = JsonSerializer.Serialize(new { mode = "rule", tun = new { enable = enableTun } });
+                var (code, body) = await RequestMihomoAsync(pipe, "PATCH", "/configs", payload, secret);
+                if (code < 200 || code >= 300)
                 {
-                    using (vDoc)
-                    {
-                        kernelOn = vDoc.RootElement.TryGetProperty("tun", out var vt)
-                            && vt.TryGetProperty("enable", out var vte)
-                            && vte.GetBoolean();
-                    }
-                }
-                if (kernelOn && IsMihomoTunAdapterUp())
-                {
-                    tunReady = true;
-                    break;
+                    throw new InvalidOperationException($"切换 Clash 规则/TUN 模式失败（HTTP {code}）：{body}");
                 }
             }
-            if (!tunReady)
-            {
-                throw new InvalidOperationException("已尝试开启 TUN，但内核或 Mihomo 虚拟网卡未就绪，已阻止启动 AI 应用。");
-            }
         }
 
-        // 确保系统代理已开启并指向本地混合端口
-        var (sysEnabled, sysServer) = GetSystemProxyState();
-        if (!sysEnabled || !sysServer.Contains($"127.0.0.1:{port}"))
-        {
-            SetSystemProxy(true, port);
-        }
+        // 即使内核已经处于目标模式，也要同步 Verge 配置，避免重载时恢复旧值
+        SyncVergeYamlTunFlag(enableTun);
+        var port = await WaitForClashModeAsync(pipe, enableTun);
 
         // 等待混合代理端口 TCP 可达
         var tcpReady = false;
@@ -532,7 +487,94 @@ public static class ClashController
             throw new InvalidOperationException($"本地代理端口 127.0.0.1:{port} 未监听。");
         }
 
+        // 混合端口就绪后再启用系统代理，避免指向未监听的端口
+        var proxyServer = $"127.0.0.1:{port}";
+        var (sysEnabled, sysServer) = GetSystemProxyState();
+        if (!sysEnabled || sysServer != proxyServer)
+        {
+            SetSystemProxy(true, port);
+            (sysEnabled, sysServer) = GetSystemProxyState();
+            if (!sysEnabled || sysServer != proxyServer)
+            {
+                throw new InvalidOperationException($"无法将系统代理设置为 {proxyServer}。");
+            }
+        }
+
         return port;
+    }
+
+    private static async Task<(string Pipe, JsonDocument Doc, string Secret)> WaitForMihomoConfigsAsync()
+    {
+        // 管道可能先出现，等待内核实际可读取配置后再切换模式
+        var timer = Stopwatch.StartNew();
+        Exception? lastError = null;
+        while (timer.Elapsed < TimeSpan.FromSeconds(20))
+        {
+            try
+            {
+                var pipe = FindMihomoPipeName(throwOnError: true);
+                if (pipe != null)
+                {
+                    var (doc, secret) = await ReadMihomoConfigsAsync(pipe);
+                    return (pipe, doc, secret);
+                }
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+            }
+            await Task.Delay(1000);
+        }
+
+        throw new TimeoutException($"等待 Clash Verge 内核就绪超时：{lastError?.Message ?? "未检测到 Mihomo 管道。"}", lastError);
+    }
+
+    private static bool IsClashModeReady(JsonElement config, bool enableTun)
+    {
+        return config.TryGetProperty("mode", out var mode)
+            && string.Equals(mode.GetString(), "rule", StringComparison.OrdinalIgnoreCase)
+            && config.TryGetProperty("tun", out var tun) && tun.ValueKind == JsonValueKind.Object
+            && tun.TryGetProperty("enable", out var enabled)
+            && enabled.ValueKind == (enableTun ? JsonValueKind.True : JsonValueKind.False)
+            && IsMihomoTunAdapterUp(throwOnError: true) == enableTun;
+    }
+
+    private static async Task<int> WaitForClashModeAsync(string pipe, bool enableTun)
+    {
+        var timer = Stopwatch.StartNew();
+        const string modeNotReady = "内核模式、TUN 开关或 Mihomo 虚拟网卡未达到目标状态。";
+        var detail = modeNotReady;
+        while (timer.Elapsed < TimeSpan.FromSeconds(8))
+        {
+            try
+            {
+                var (doc, _) = await ReadMihomoConfigsAsync(pipe);
+                using (doc)
+                {
+                    if (!IsClashModeReady(doc.RootElement, enableTun))
+                    {
+                        detail = modeNotReady;
+                    }
+                    else if (doc.RootElement.TryGetProperty("mixed-port", out var mixedPort)
+                        && mixedPort.ValueKind == JsonValueKind.Number
+                        && mixedPort.TryGetInt32(out var port) && port is > 0 and <= IPEndPoint.MaxPort)
+                    {
+                        return port;
+                    }
+                    else
+                    {
+                        detail = "Mihomo 未提供有效的混合代理端口。";
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                detail = ex.Message;
+            }
+            await Task.Delay(500);
+        }
+
+        throw new TimeoutException($"等待 Clash 进入规则模式（TUN {(enableTun ? "开" : "关")}）超时：{detail}");
     }
 
     private static async Task<bool> CheckTcpPortAsync(string host, int port)
@@ -748,7 +790,14 @@ public static class ClashController
         }
 
         // 同步更新 Clash Verge 配置文件，防止后续配置重载把 TUN 拉回开启状态
-        SyncVergeYamlTunFlag(false);
+        try
+        {
+            SyncVergeYamlTunFlag(false, allowMissing: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (false, $"同步 Clash Verge 的 TUN 配置失败：{ex.Message}");
+        }
 
         // 等待 800ms 后严格双重校验：回读内核必须成功且 tun.enable==false，同时 Mihomo 虚拟网卡必须已下线
         await Task.Delay(800);

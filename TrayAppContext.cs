@@ -6,7 +6,7 @@ namespace AiWorkbenchTray;
 
 /// <summary>
 /// Windows 右下角系统托盘主控制器
-/// 提供右键一键启动、测通、收工（关 AI+关 TUN）、全关（关 AI+关 Clash）、开机自启以及左键查看状态。
+/// 提供右键一键启动、打开 Clash、测通、收工（关 AI+关 TUN）、全关（关 AI+关 Clash）、开机自启以及左键查看状态。
 /// </summary>
 public sealed class TrayAppContext : ApplicationContext
 {
@@ -21,6 +21,8 @@ public sealed class TrayAppContext : ApplicationContext
     private readonly ToolStripMenuItem _itemLaunchAg;
     private readonly ToolStripMenuItem _itemLaunchBoth;
     private readonly ToolStripMenuItem _itemLaunchCodex;
+    private readonly ToolStripMenuItem _itemOpenClashTun;
+    private readonly ToolStripMenuItem _itemOpenClashWithoutTun;
     private readonly ToolStripMenuItem _itemTestProxy;
     private readonly ToolStripMenuItem _itemShutdownTun;
     private readonly ToolStripMenuItem _itemShutdownAll;
@@ -40,6 +42,8 @@ public sealed class TrayAppContext : ApplicationContext
         _itemLaunchAg = new ToolStripMenuItem("一键启动 (Antigravity)", null, async (_, _) => await RunStartupFlowAsync(launchAntigravity: true, launchCodex: false));
         _itemLaunchBoth = new ToolStripMenuItem("一键启动 (Antigravity + Codex)", null, async (_, _) => await RunStartupFlowAsync(launchAntigravity: true, launchCodex: true));
         _itemLaunchCodex = new ToolStripMenuItem("一键启动 (仅 Codex)", null, async (_, _) => await RunStartupFlowAsync(launchAntigravity: false, launchCodex: true));
+        _itemOpenClashTun = new ToolStripMenuItem("打开 Clash（TUN）", null, async (_, _) => await RunOpenClashAsync(enableTun: true));
+        _itemOpenClashWithoutTun = new ToolStripMenuItem("打开 Clash（非 TUN）", null, async (_, _) => await RunOpenClashAsync(enableTun: false));
         _itemTestProxy = new ToolStripMenuItem("仅测试代理连通性", null, async (_, _) => await RunProbeOnlyAsync())
         {
             Enabled = false
@@ -61,6 +65,8 @@ public sealed class TrayAppContext : ApplicationContext
             _itemLaunchAg,
             _itemLaunchBoth,
             _itemLaunchCodex,
+            _itemOpenClashTun,
+            _itemOpenClashWithoutTun,
             _itemTestProxy,
             new ToolStripSeparator(),
             _itemShutdownTun,
@@ -117,6 +123,8 @@ public sealed class TrayAppContext : ApplicationContext
         _itemLaunchAg.Enabled = !busy;
         _itemLaunchBoth.Enabled = !busy;
         _itemLaunchCodex.Enabled = !busy;
+        _itemOpenClashTun.Enabled = !busy;
+        _itemOpenClashWithoutTun.Enabled = !busy;
         _itemShutdownTun.Enabled = !busy;
         _itemShutdownAll.Enabled = !busy;
 
@@ -248,6 +256,29 @@ public sealed class TrayAppContext : ApplicationContext
         catch (Exception ex)
         {
             ShowTip("一键启动失败", ex.Message, ToolTipIcon.Error);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
+    /// <summary>
+    /// 启动 Clash 或切换已运行实例的 TUN 模式
+    /// </summary>
+    private async Task RunOpenClashAsync(bool enableTun)
+    {
+        if (_isBusy) return;
+        var tunState = enableTun ? "开" : "关";
+        SetBusy(true, $"AI 工作台：正在配置 Clash（TUN {tunState}）...");
+        try
+        {
+            await Task.Run(() => ClashController.EnsureClashRuleSysProxyAsync(enableTun));
+            ShowTip($"Clash 已就绪（TUN {tunState}）", "规则模式 | 系统代理已开", ToolTipIcon.Info);
+        }
+        catch (Exception ex)
+        {
+            ShowTip($"打开 Clash 失败（TUN {tunState}）", ex.Message, ToolTipIcon.Error);
         }
         finally
         {
